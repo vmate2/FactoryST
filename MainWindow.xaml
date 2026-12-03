@@ -1,0 +1,343 @@
+<Window x:Class="FactoryST.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:avalonedit="http://icsharpcode.net/sharpdevelop/avalonedit"
+        Title="FactoryST Studio — IEC 61131-3 Structured Text IDE"
+        Icon="pack://application:,,,/app.ico"
+        Height="840" Width="1400" MinHeight="640" MinWidth="1060"
+        Background="{StaticResource BgDark}" Foreground="{StaticResource TextPrimary}"
+        WindowStartupLocation="CenterScreen"
+        PreviewKeyDown="Window_PreviewKeyDown"
+        Closing="Window_Closing">
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition x:Name="BottomPanelRow" Height="190"/>
+            <RowDefinition Height="26"/>
+        </Grid.RowDefinitions>
+
+        <!-- ROW 0: PROJECT FILE & REAL-WORLD PLC HARDWARE BAR -->
+        <Border Grid.Row="0" Background="#1E2229" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="0,0,0,1" Padding="10,5">
+            <DockPanel LastChildFill="False">
+                <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                    <Button Content="New" Click="NewProjectBtn_Click" Padding="9,3" FontSize="11" ToolTip="New Project (Ctrl+N)"/>
+                    <Button Content="Open..." Click="OpenProjectBtn_Click" Padding="9,3" FontSize="11" Margin="5,0,0,0" ToolTip="Open .fstproj or .st file (Ctrl+O)"/>
+                    <Button Content="Save" Click="SaveProjectBtn_Click" Padding="9,3" FontSize="11" Margin="5,0,0,0" ToolTip="Save Project (Ctrl+S)"/>
+                    <Button Content="Save As..." Click="SaveProjectAsBtn_Click" Padding="9,3" FontSize="11" Margin="5,0,0,0" ToolTip="Save As (Ctrl+Shift+S)"/>
+                    <Button Content="Find (Ctrl+F)" Click="OpenFindBtn_Click" Padding="9,3" FontSize="11" Margin="12,0,0,0" ToolTip="Find &amp; Replace in code (Ctrl+F / Ctrl+H)"/>
+
+                    <!-- Built-in ST Examples -->
+                    <ComboBox x:Name="ExamplesCombo" Width="215" Margin="12,0,0,0" FontSize="11" Padding="6,3"
+                              SelectionChanged="ExamplesCombo_SelectionChanged" ToolTip="Load a ready-to-run Factory I/O Structured Text example">
+                        <ComboBoxItem Content="Load Example Template..." IsSelected="True"/>
+                        <ComboBoxItem Content="1. Conveyor + Batch Counter"/>
+                        <ComboBoxItem Content="2. Traffic Light (CASE State Machine)"/>
+                        <ComboBoxItem Content="3. Analog Tank Level (SCALE + Hysteresis)"/>
+                        <ComboBoxItem Content="4. Edge Diverter Sorter (R_TRIG + TP)"/>
+                    </ComboBox>
+                </StackPanel>
+
+                <!-- Real-World PLC Hardware Profile Selector -->
+                <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                    <TextBlock x:Name="PlcHardwareBadge" Text="Factory I/O Full SoftPLC (64 DI / 64 DO / 16 AI / 16 AO)"
+                               FontFamily="Consolas" FontSize="11" Foreground="#93C5FD" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                    <Button Content="PLC Hardware Config..." Click="PlcConfigBtn_Click" Padding="10,3" FontSize="11"
+                            Background="#2C313A" BorderBrush="#3B82F6"
+                            ToolTip="Configure PLC I/O limits (S7-1200, Micro850, etc.), input filter debounce, relay delay, and watchdog"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- ROW 1: FACTORY I/O CONNECTION & PLC EXECUTION TOOLBAR -->
+        <Border Grid.Row="1" Background="{StaticResource BgHeader}" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="0,0,0,1" Padding="10,7">
+            <DockPanel LastChildFill="False">
+                <!-- Factory I/O Connection Controls -->
+                <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                    <Ellipse x:Name="ConnectionLed" Width="11" Height="11" Fill="#EF4444" Margin="2,0,8,0"/>
+                    <TextBlock Text="Factory I/O:" FontWeight="Bold" Foreground="{StaticResource TextBright}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                    <TextBox x:Name="HostBox" Text="127.0.0.1" Width="105" ToolTip="Factory I/O Modbus TCP/IP Server IP"/>
+                    <TextBlock Text=":" VerticalAlignment="Center" Margin="4,0"/>
+                    <TextBox x:Name="PortBox" Text="502" Width="54" ToolTip="Modbus TCP Port (default 502)"/>
+                    <CheckBox x:Name="UseCoilsForInputsCheck" Content="Read Coils (FC01)" Foreground="{StaticResource TextPrimary}"
+                              VerticalAlignment="Center" Margin="10,0,0,0"
+                              ToolTip="Check this if Factory I/O 'Write Digital' is set to Coils instead of Inputs"/>
+                    <Button x:Name="ConnectBtn" Content="Connect" Click="ConnectBtn_Click" Margin="10,0,0,0" Background="#1D4ED8" BorderBrush="#2563EB"/>
+                    <Button x:Name="HelpBtn" Content="Setup Guide (?)" Click="HelpBtn_Click" Margin="6,0,0,0" ToolTip="How to configure Factory I/O driver"/>
+                </StackPanel>
+
+                <!-- PLC Execution Controls -->
+                <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                    <TextBlock Text="Cycle (ms):" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                    <TextBox x:Name="ScanCycleBox" Text="10" Width="44" ToolTip="PLC deterministic scan cycle period in milliseconds"/>
+                    <Button x:Name="RunBtn" Content="▶ Compile &amp; Run (F5)" Click="RunBtn_Click" Margin="10,0,0,0" Background="#15803D" BorderBrush="#16A34A"/>
+                    <Button x:Name="StepBtn" Content="Step Scan" Click="StepBtn_Click" Margin="6,0,0,0" ToolTip="Execute a single PLC scan cycle"/>
+                    <Button x:Name="StopBtn" Content="■ Stop" Click="StopBtn_Click" IsEnabled="False" Margin="6,0,0,0" Background="#991B1B" BorderBrush="#DC2626"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- ROW 2: MAIN WORKSPACE: EDITOR + LIVE I/O & WATCH PANEL -->
+        <Grid Grid.Row="2">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" MinWidth="460"/>
+                <ColumnDefinition Width="5"/>
+                <ColumnDefinition Width="465" MinWidth="360"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- Structured Text Editor with Find/Replace & IntelliSense -->
+            <Border Grid.Column="0" Background="#1E1E1E">
+                <Grid>
+                    <avalonedit:TextEditor x:Name="CodeEditor"
+                                           FontFamily="Consolas"
+                                           FontSize="14"
+                                           Background="#1E1E1E"
+                                           Foreground="#ABB2BF"
+                                           LineNumbersForeground="#5C6370"
+                                           ShowLineNumbers="True"
+                                           WordWrap="False"
+                                           HorizontalScrollBarVisibility="Auto"
+                                           VerticalScrollBarVisibility="Auto"
+                                           Padding="8"
+                                           TextChanged="CodeEditor_TextChanged"/>
+
+                    <!-- Floating Find & Replace Panel (Ctrl+F / Ctrl+H) -->
+                    <Border x:Name="FindBar" Visibility="Collapsed"
+                            VerticalAlignment="Top" HorizontalAlignment="Right" Margin="0,8,22,0"
+                            Background="#252932" BorderBrush="#3B82F6" BorderThickness="1" CornerRadius="5" Padding="8">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal">
+                                <TextBox x:Name="FindTextBox" Width="190" FontFamily="Consolas" FontSize="12"
+                                         TextChanged="FindTextBox_TextChanged" PreviewKeyDown="FindTextBox_PreviewKeyDown"
+                                         ToolTip="Find text (Enter = Next, Shift+Enter = Previous, Esc = Close)"/>
+                                <ToggleButton x:Name="MatchCaseToggle" Content="Aa" Width="26" Margin="4,0,0,0" FontWeight="Bold"
+                                              Background="#181A1F" Foreground="#ABB2BF" BorderBrush="#3E4451"
+                                              Checked="FindOption_Changed" Unchecked="FindOption_Changed" ToolTip="Match Case"/>
+                                <ToggleButton x:Name="WholeWordToggle" Content="W" Width="26" Margin="3,0,0,0" FontWeight="Bold"
+                                              Background="#181A1F" Foreground="#ABB2BF" BorderBrush="#3E4451"
+                                              Checked="FindOption_Changed" Unchecked="FindOption_Changed" ToolTip="Match Whole Word"/>
+                                <TextBlock x:Name="FindCountText" Text="0/0" FontFamily="Consolas" FontSize="11" Foreground="#9CA3AF"
+                                           VerticalAlignment="Center" Margin="8,0" MinWidth="38" TextAlignment="Center"/>
+                                <Button Content="▲" Padding="6,2" FontSize="10" Click="FindPrevBtn_Click" ToolTip="Previous Match (Shift+F3)"/>
+                                <Button Content="▼" Padding="6,2" FontSize="10" Margin="3,0,0,0" Click="FindNextBtn_Click" ToolTip="Next Match (F3)"/>
+                                <Button Content="✕" Padding="6,2" FontSize="10" Margin="6,0,0,0" Click="CloseFindBtn_Click" ToolTip="Close (Esc)"/>
+                            </StackPanel>
+                            <StackPanel x:Name="ReplaceRow" Orientation="Horizontal" Margin="0,6,0,0" Visibility="Collapsed">
+                                <TextBox x:Name="ReplaceTextBox" Width="190" FontFamily="Consolas" FontSize="12"
+                                         PreviewKeyDown="ReplaceTextBox_PreviewKeyDown" ToolTip="Replacement text"/>
+                                <Button Content="Replace" Padding="8,2" FontSize="11" Margin="4,0,0,0" Click="ReplaceOneBtn_Click"/>
+                                <Button Content="All" Padding="8,2" FontSize="11" Margin="4,0,0,0" Click="ReplaceAllBtn_Click"/>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Floating Signature / Parameter Hint Banner -->
+                    <Border x:Name="SignatureBanner" Visibility="Collapsed"
+                            VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="0,0,22,12"
+                            Background="#252932" BorderBrush="#3B82F6" BorderThickness="1" CornerRadius="4" Padding="10,5">
+                        <TextBlock x:Name="SignatureText" FontFamily="Consolas" FontSize="12" Foreground="#93C5FD"/>
+                    </Border>
+                </Grid>
+            </Border>
+
+            <GridSplitter Grid.Column="1" Width="5" HorizontalAlignment="Stretch" Background="{StaticResource BorderBrushDark}"/>
+
+            <!-- Right Panel: Factory I/O Live I/O + Watch Table -->
+            <Grid Grid.Column="2" Background="{StaticResource BgPanel}">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="1.35*"/>
+                    <RowDefinition Height="4"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+
+                <!-- Factory I/O Digital & Analog I/O Table -->
+                <DockPanel Grid.Row="0">
+                    <Border DockPanel.Dock="Top" Background="{StaticResource BgHeader}" Padding="8,6" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="0,0,0,1">
+                        <DockPanel>
+                            <TextBlock Text="FACTORY I/O POINTS" FontWeight="Bold" FontSize="11" Foreground="{StaticResource TextBright}" VerticalAlignment="Center"/>
+                            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                                <Button Content="Import Scene/CSV" Click="ImportSceneBtn_Click" Padding="7,2" FontSize="11"
+                                        ToolTip="Import mapped I/O from a .factoryio scene or Name, Type, Data Type, Address CSV file"/>
+                                <CheckBox x:Name="AutoWatchSceneCheck" Content="Auto" Foreground="{StaticResource TextPrimary}" FontSize="11"
+                                          VerticalAlignment="Center" Margin="6,0,0,0" Checked="AutoWatchSceneCheck_Changed" Unchecked="AutoWatchSceneCheck_Changed"
+                                          ToolTip="Automatically re-import when you save (Ctrl+S) your scene in Factory I/O"/>
+                                <CheckBox x:Name="ImportSceneCodeCheck" Content="Inject VAR" IsChecked="True" Foreground="{StaticResource TextPrimary}" FontSize="11"
+                                          VerticalAlignment="Center" Margin="6,0,0,0" ToolTip="Generate declarations for imported scene tags"/>
+                                <CheckBox x:Name="ImportAtCaretCheck" Content="@ caret" Foreground="{StaticResource TextPrimary}" FontSize="11"
+                                          VerticalAlignment="Center" Margin="4,0,0,0" ToolTip="Insert the VAR block/declarations at the editor caret"/>
+                                <Button Content="Sync → VAR" Click="SyncAllTagsBtn_Click" Padding="7,2" FontSize="11" Margin="6,0,0,0"
+                                        Background="#1D4ED8" BorderBrush="#2563EB"
+                                        ToolTip="Insert/update all named I/O tags into your Structured Text VAR block"/>
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="8">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,6">
+                                <TextBlock Text="Digital Inputs (%IX) &amp; Coils (%QX — [A/1/0]=Force)" FontSize="11" Foreground="#8B949E"/>
+                                <TextBlock x:Name="IoModeBadge" Text="SIMULATION MODE" DockPanel.Dock="Right" FontSize="10" FontWeight="Bold" Foreground="{StaticResource AccentAmber}"/>
+                            </DockPanel>
+                            <ItemsControl x:Name="DigitalIoList">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Grid Margin="0,2">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="46"/>
+                                                <ColumnDefinition Width="20"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="19"/>
+                                                <ColumnDefinition Width="8"/>
+                                                <ColumnDefinition Width="46"/>
+                                                <ColumnDefinition Width="17"/>
+                                                <ColumnDefinition Width="21"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="19"/>
+                                            </Grid.ColumnDefinitions>
+
+                                            <!-- Input (%IX) -->
+                                            <TextBlock Grid.Column="0" Text="{Binding InAddr}" FontFamily="Consolas" FontSize="11" VerticalAlignment="Center" Foreground="#56B6C2" Visibility="{Binding InVisibility}"/>
+                                            <Button Grid.Column="1" Width="17" Height="17" Style="{StaticResource IoToggleButtonStyle}" Visibility="{Binding InVisibility}"
+                                                    Click="ToggleInputBit_Click" Tag="{Binding BitIndex}"
+                                                    Background="{Binding InColor}" ToolTip="Click to force/toggle %IX input bit"/>
+                                            <TextBox Grid.Column="2" Text="{Binding InTag, UpdateSourceTrigger=PropertyChanged}" Visibility="{Binding InVisibility}"
+                                                     FontSize="11" Padding="4,1" Margin="3,0,0,0" ToolTip="Device name for this input"/>
+                                            <Button Grid.Column="3" Content="+" Padding="0" Width="17" Height="18" FontSize="11" Margin="2,0,0,0" Visibility="{Binding InVisibility}"
+                                                    Click="AddSingleInTag_Click" Tag="{Binding}" ToolTip="Add this input variable to your ST VAR block"/>
+
+                                            <!-- Output (%QX) -->
+                                            <TextBlock Grid.Column="5" Text="{Binding OutAddr}" FontFamily="Consolas" FontSize="11" VerticalAlignment="Center" Foreground="#E5C07B" Visibility="{Binding OutVisibility}"/>
+                                            <Ellipse Grid.Column="6" Width="13" Height="13" Fill="{Binding OutColor}" Stroke="#4B5563" StrokeThickness="1" Visibility="{Binding OutVisibility}"/>
+                                            <Button Grid.Column="7" Content="{Binding ForceBadge}" Width="18" Height="17" Padding="0" FontSize="10" FontWeight="Bold"
+                                                    Background="{Binding ForceBg}" Foreground="White" Margin="2,0,0,0" Visibility="{Binding OutVisibility}"
+                                                    Click="CycleOutputForce_Click" Tag="{Binding BitIndex}"
+                                                    ToolTip="Cycle Output Force: A = Auto (Program), 1 = Force ON, 0 = Force OFF"/>
+                                            <TextBox Grid.Column="8" Text="{Binding OutTag, UpdateSourceTrigger=PropertyChanged}" Visibility="{Binding OutVisibility}"
+                                                     FontSize="11" Padding="4,1" Margin="3,0,0,0" ToolTip="Device name for this coil/output"/>
+                                            <Button Grid.Column="9" Content="+" Padding="0" Width="17" Height="18" FontSize="11" Margin="2,0,0,0" Visibility="{Binding OutVisibility}"
+                                                    Click="AddSingleOutTag_Click" Tag="{Binding}" ToolTip="Add this output variable to your ST VAR block"/>
+                                        </Grid>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+
+                            <TextBlock Text="Analog Registers (%IW Sensors / %QW Actuators &amp; Displays)" FontSize="11" Foreground="#8B949E" Margin="0,10,0,4"/>
+                            <ItemsControl x:Name="AnalogIoList">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Grid Margin="0,2">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="42"/>
+                                                <ColumnDefinition Width="58"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="10"/>
+                                                <ColumnDefinition Width="42"/>
+                                                <ColumnDefinition Width="56"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="{Binding IwAddr}" FontFamily="Consolas" FontSize="11" VerticalAlignment="Center" Foreground="#56B6C2" Visibility="{Binding IwVisibility}"/>
+                                            <TextBox Grid.Column="1" Text="{Binding IwValue, UpdateSourceTrigger=PropertyChanged}" Visibility="{Binding IwVisibility}"
+                                                     FontFamily="Consolas" FontSize="11" Padding="4,1" LostFocus="AnalogInput_LostFocus" Tag="{Binding RegIndex}"/>
+                                            <TextBox Grid.Column="2" Text="{Binding IwTag, UpdateSourceTrigger=PropertyChanged}" Visibility="{Binding IwVisibility}"
+                                                     FontSize="11" Padding="4,1" Margin="3,0,0,0" ToolTip="Analog input tag name"/>
+
+                                            <TextBlock Grid.Column="4" Text="{Binding QwAddr}" FontFamily="Consolas" FontSize="11" VerticalAlignment="Center" Foreground="#E5C07B" Visibility="{Binding QwVisibility}"/>
+                                            <TextBlock Grid.Column="5" Text="{Binding QwValue}" FontFamily="Consolas" FontSize="12" FontWeight="Bold" VerticalAlignment="Center" Foreground="#98C379" Visibility="{Binding QwVisibility}"/>
+                                            <TextBox Grid.Column="6" Text="{Binding QwTag, UpdateSourceTrigger=PropertyChanged}" Visibility="{Binding QwVisibility}"
+                                                     FontSize="11" Padding="4,1" Margin="3,0,0,0" ToolTip="Analog output tag name"/>
+                                        </Grid>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </ScrollViewer>
+                </DockPanel>
+
+                <GridSplitter Grid.Row="1" Height="4" HorizontalAlignment="Stretch" Background="{StaticResource BorderBrushDark}"/>
+
+                <!-- Live Variable Watch Table -->
+                <DockPanel Grid.Row="2">
+                    <Border DockPanel.Dock="Top" Background="{StaticResource BgHeader}" Padding="8,5" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="0,0,0,1">
+                        <DockPanel>
+                            <TextBlock Text="LIVE VARIABLE &amp; TIMER WATCH" FontWeight="Bold" FontSize="11" Foreground="{StaticResource TextBright}" VerticalAlignment="Center"/>
+                            <Button Content="Cold Reset (Clear RETAIN)" DockPanel.Dock="Right" Padding="7,2" FontSize="10"
+                                    Click="ColdResetBtn_Click" ToolTip="Clear all VAR_RETAIN memory and reset timers/counters"/>
+                        </DockPanel>
+                    </Border>
+                    <DataGrid x:Name="WatchGrid" AutoGenerateColumns="False" IsReadOnly="True"
+                              Background="{StaticResource BgPanel}" Foreground="{StaticResource TextBright}"
+                              RowBackground="#21252B" AlternatingRowBackground="#262B33"
+                              GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#333842"
+                              HeadersVisibility="Column" BorderThickness="0" FontFamily="Consolas" FontSize="12">
+                        <DataGrid.ColumnHeaderStyle>
+                            <Style TargetType="DataGridColumnHeader">
+                                <Setter Property="Background" Value="#282C34"/>
+                                <Setter Property="Foreground" Value="#ABB2BF"/>
+                                <Setter Property="Padding" Value="8,4"/>
+                                <Setter Property="FontWeight" Value="Bold"/>
+                            </Style>
+                        </DataGrid.ColumnHeaderStyle>
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Variable" Binding="{Binding Name}" Width="1.2*"/>
+                            <DataGridTextColumn Header="Type" Binding="{Binding Type}" Width="0.8*"/>
+                            <DataGridTextColumn Header="Live Value" Binding="{Binding Value}" Width="1.4*"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </DockPanel>
+            </Grid>
+        </Grid>
+
+        <!-- ROW 3: COLLAPSIBLE DIAGNOSTICS AND LIVE TREND PANEL -->
+        <TabControl Grid.Row="3" x:Name="BottomTabs" Background="{StaticResource BgPanel}" Foreground="{StaticResource TextPrimary}">
+            <TabItem Header="Diagnostics">
+                <DockPanel Background="{StaticResource BgPanel}">
+                    <Border DockPanel.Dock="Top" Background="{StaticResource BgHeader}" Padding="10,4" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="0,0,0,1">
+                        <DockPanel>
+                            <TextBlock Text="DIAGNOSTICS (Double-click error to jump to line)" FontWeight="Bold" FontSize="11" Foreground="{StaticResource TextBright}" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="EditorCheckStatus" Text="Live syntax check: ready" DockPanel.Dock="Right"
+                                       FontSize="11" Foreground="#9CA3AF" VerticalAlignment="Center" Margin="12,0,10,0"/>
+                            <Button Content="Collapse" DockPanel.Dock="Right" Padding="7,1" FontSize="10" Click="ToggleBottomPanel_Click"/>
+                        </DockPanel>
+                    </Border>
+                    <ListBox x:Name="DiagnosticsList" Background="#181A1F" Foreground="#E6E9EF" BorderThickness="0"
+                             FontFamily="Consolas" FontSize="12" MouseDoubleClick="DiagnosticsList_MouseDoubleClick"/>
+                </DockPanel>
+            </TabItem>
+            <TabItem Header="Live Trend">
+                <DockPanel Background="{StaticResource BgPanel}">
+                    <Border DockPanel.Dock="Top" Background="{StaticResource BgHeader}" Padding="8,4" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="0,0,0,1">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="Window:" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                            <ComboBox x:Name="TrendWindowBox" Width="65" SelectedIndex="1" VerticalContentAlignment="Center">
+                                <ComboBoxItem Content="15 s"/>
+                                <ComboBoxItem Content="20 s"/>
+                                <ComboBoxItem Content="30 s"/>
+                            </ComboBox>
+                            <CheckBox x:Name="TrendIwCheck" Content="%IW" IsChecked="True" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="TrendIwIndexBox" Width="48" Margin="3,0,0,0" VerticalContentAlignment="Center"/>
+                            <CheckBox x:Name="TrendQwCheck" Content="%QW" IsChecked="True" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="TrendQwIndexBox" Width="48" Margin="3,0,0,0" VerticalContentAlignment="Center"/>
+                            <CheckBox x:Name="TrendIxCheck" Content="%IX bit" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="TrendIxIndexBox" Width="48" Margin="3,0,0,0" VerticalContentAlignment="Center"/>
+                            <CheckBox x:Name="TrendQxCheck" Content="%QX bit" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="TrendQxIndexBox" Width="48" Margin="3,0,0,0" VerticalContentAlignment="Center"/>
+                            <Button Content="Collapse" Margin="12,0,0,0" Padding="7,1" FontSize="10" Click="ToggleBottomPanel_Click"/>
+                        </StackPanel>
+                    </Border>
+                    <Canvas x:Name="TrendCanvas" Background="#181A1F" ClipToBounds="True"/>
+                </DockPanel>
+            </TabItem>
+        </TabControl>
+
+        <!-- ROW 4: STATUS BAR -->
+        <Border Grid.Row="4" Background="#1D4ED8" Padding="10,0">
+            <DockPanel LastChildFill="False">
+                <TextBlock x:Name="StatusPlcText" Text="PLC: STOPPED" Foreground="White" FontWeight="Bold" FontSize="11" VerticalAlignment="Center" DockPanel.Dock="Left"/>
+                <Button x:Name="ShowBottomPanelBtn" Content="Show Panel" Visibility="Collapsed" Padding="7,1" FontSize="10" Margin="12,0,0,0"
+                        Click="ToggleBottomPanel_Click" DockPanel.Dock="Left"/>
+                <TextBlock x:Name="StatusPerfText" Text="Logic: 0.000 ms | Modbus RTT: Offline | Caret: Ln 1, Col 1" Foreground="#DBEAFE" FontSize="11" VerticalAlignment="Center" DockPanel.Dock="Right"/>
+            </DockPanel>
+        </Border>
+    </Grid>
+</Window>

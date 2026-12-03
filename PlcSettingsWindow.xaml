@@ -1,0 +1,104 @@
+<Window x:Class="FactoryST.PlcSettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="PLC Hardware &amp; Runtime Configuration"
+        Height="530" Width="520" ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner"
+        Background="#181A1F" Foreground="#ABB2BF">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Preset Selector -->
+        <Border Grid.Row="0" Background="#21252B" BorderBrush="#333842" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,12">
+            <StackPanel>
+                <TextBlock Text="REAL-WORLD PLC HARDWARE PRESET" FontWeight="Bold" FontSize="11" Foreground="#60A5FA" Margin="0,0,0,6"/>
+                <ComboBox x:Name="PresetCombo" SelectionChanged="PresetCombo_SelectionChanged" Padding="6,4" FontWeight="SemiBold"/>
+                <TextBlock x:Name="RangePreviewText" Text="%IX0.0 .. %IX7.7  |  %QX0.0 .. %QX7.7" FontFamily="Consolas" FontSize="11" Foreground="#98C379" Margin="0,8,0,0"/>
+            </StackPanel>
+        </Border>
+
+        <!-- Parameters Grid -->
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+                <!-- I/O Card Capacity -->
+                <Border Background="#21252B" BorderBrush="#333842" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,12">
+                    <StackPanel>
+                        <TextBlock Text="PHYSICAL I/O MODULE CAPACITY" FontWeight="Bold" FontSize="11" Foreground="#E5C07B" Margin="0,0,0,8"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="90"/>
+                                <ColumnDefinition Width="16"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="90"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="32"/>
+                                <RowDefinition Height="32"/>
+                            </Grid.RowDefinitions>
+
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Digital Inputs (%IX):" VerticalAlignment="Center"/>
+                            <TextBox x:Name="DiCountBox" Grid.Row="0" Grid.Column="1" TextChanged="IoCount_TextChanged"/>
+
+                            <TextBlock Grid.Row="0" Grid.Column="3" Text="Digital Outputs (%QX):" VerticalAlignment="Center"/>
+                            <TextBox x:Name="DoCountBox" Grid.Row="0" Grid.Column="4" TextChanged="IoCount_TextChanged"/>
+
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Analog Inputs (%IW):" VerticalAlignment="Center"/>
+                            <TextBox x:Name="AiCountBox" Grid.Row="1" Grid.Column="1" TextChanged="IoCount_TextChanged"/>
+
+                            <TextBlock Grid.Row="1" Grid.Column="3" Text="Analog Outputs (%QW):" VerticalAlignment="Center"/>
+                            <TextBox x:Name="AoCountBox" Grid.Row="1" Grid.Column="4" TextChanged="IoCount_TextChanged"/>
+                        </Grid>
+                        <CheckBox x:Name="EnforceBoundsCheck" Content="Enforce hardware I/O bounds during compilation (reject out-of-range addresses)"
+                                  Foreground="#ABB2BF" Margin="0,8,0,0"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Real-World Electrical Timing & Watchdog -->
+                <Border Background="#21252B" BorderBrush="#333842" BorderThickness="1" CornerRadius="6" Padding="12">
+                    <StackPanel>
+                        <TextBlock Text="SCAN CYCLE, WATCHDOG &amp; ELECTRICAL I/O TIMING" FontWeight="Bold" FontSize="11" Foreground="#56B6C2" Margin="0,0,0,8"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="95"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="32"/>
+                                <RowDefinition Height="32"/>
+                                <RowDefinition Height="32"/>
+                                <RowDefinition Height="32"/>
+                                <RowDefinition Height="32"/>
+                            </Grid.RowDefinitions>
+
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Input Debounce / Filter Delay (ms):" VerticalAlignment="Center"/>
+                            <TextBox x:Name="InputFilterBox" Grid.Row="0" Grid.Column="1"/>
+
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Output Relay Switching Delay (ms):" VerticalAlignment="Center"/>
+                            <TextBox x:Name="OutputDelayBox" Grid.Row="1" Grid.Column="1"/>
+
+                            <TextBlock Grid.Row="2" Grid.Column="0" Text="Target PLC Scan Cycle (ms):" VerticalAlignment="Center"/>
+                            <TextBox x:Name="ScanCycleBox" Grid.Row="2" Grid.Column="1"/>
+
+                            <TextBlock Grid.Row="3" Grid.Column="0" Text="Scan Watchdog Timeout (ms):" VerticalAlignment="Center"/>
+                            <TextBox x:Name="WatchdogBox" Grid.Row="3" Grid.Column="1"/>
+
+                            <TextBlock Grid.Row="4" Grid.Column="0" Text="Modbus Slave / Unit ID (1 - 247):" VerticalAlignment="Center"/>
+                            <TextBox x:Name="UnitIdBox" Grid.Row="4" Grid.Column="1"/>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- Dialog Buttons -->
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+            <Button Content="Cancel" Width="90" Click="CancelBtn_Click" Margin="0,0,8,0"/>
+            <Button Content="Apply Hardware Config" Width="165" Click="ApplyBtn_Click" Background="#1D4ED8" BorderBrush="#2563EB"/>
+        </StackPanel>
+    </Grid>
+</Window>
