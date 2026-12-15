@@ -122,7 +122,18 @@ public sealed class IoImage
     }
 }
 
-public sealed record CompileDiagnostic(int Line, int Column, string Message);
+public enum CompileDiagnosticSeverity
+{
+    Error,
+    Warning
+}
+
+public sealed record CompileDiagnostic(
+    int Line,
+    int Column,
+    int Length,
+    CompileDiagnosticSeverity Severity,
+    string Message);
 
 public sealed record DeclaredSymbol(string Name, string DataType, string? IoAddress, string Section);
 
@@ -462,15 +473,22 @@ public sealed class ExecContext(StRuntimeProgram program, IoImage io, long delta
 public abstract class StExpr
 {
     public abstract StValue Evaluate(ExecContext ctx);
+
+    public virtual StDataType? InferType(IReadOnlyDictionary<string, StValue> variables) => null;
 }
 
 public sealed class LiteralExpr(StValue value) : StExpr
 {
+    public StValue Value => value;
+    public override StDataType? InferType(IReadOnlyDictionary<string, StValue> variables) => value.Type;
     public override StValue Evaluate(ExecContext ctx) => value;
 }
 
 public sealed class DirectAddressExpr(DirectAddress addr) : StExpr
 {
+    public override StDataType? InferType(IReadOnlyDictionary<string, StValue> variables) =>
+        addr.Area is "IX" or "QX" ? StDataType.Bool : StDataType.Int;
+
     public override StValue Evaluate(ExecContext ctx)
     {
         if (addr.Area is "IX" or "QX")
@@ -494,6 +512,17 @@ public sealed class DirectAddressExpr(DirectAddress addr) : StExpr
 
 public sealed class VarAccessExpr(string name, string? member, StExpr? indexExpr, int line, int col) : StExpr
 {
+    public override StDataType? InferType(IReadOnlyDictionary<string, StValue> variables)
+    {
+        if (!variables.TryGetValue(name, out var value))
+            return null;
+        if (member != null)
+            return value.Members != null && value.Members.TryGetValue(member, out var memberValue)
+                ? memberValue.Type
+                : null;
+        return indexExpr != null && value.Type == StDataType.Array ? value.ArrayElementType : value.Type;
+    }
+
     public override StValue Evaluate(ExecContext ctx)
     {
         if (!ctx.TryGetVariable(name, out var v))
@@ -520,6 +549,12 @@ public sealed class VarAccessExpr(string name, string? member, StExpr? indexExpr
 
 public sealed class UnaryExpr(string op, StExpr operand) : StExpr
 {
+    public string Operator => op;
+    public StExpr Operand => operand;
+
+    public override StDataType? InferType(IReadOnlyDictionary<string, StValue> variables) =>
+        op == "NOT" ? StDataType.Bool : operand.InferType(variables);
+
     public override StValue Evaluate(ExecContext ctx)
     {
         var v = operand.Evaluate(ctx);
@@ -537,6 +572,20 @@ public sealed class UnaryExpr(string op, StExpr operand) : StExpr
 
 public sealed class BinaryExpr(string op, StExpr left, StExpr right) : StExpr
 {
+    public override StDataType? InferType(IReadOnlyDictionary<string, StValue> variables)
+    {
+        if (op is "AND" or "OR" or "XOR" or "=" or "<>" or "<" or "<=" or ">" or ">=")
+            return StDataType.Bool;
+
+        var leftType = left.InferType(variables);
+        var rightType = right.InferType(variables);
+        if (leftType == StDataType.Real || rightType == StDataType.Real)
+            return StDataType.Real;
+        if (leftType == StDataType.Time || rightType == StDataType.Time)
+            return StDataType.Time;
+        return leftType.HasValue && rightType.HasValue ? StDataType.DInt : null;
+    }
+
     public override StValue Evaluate(ExecContext ctx)
     {
         var l = left.Evaluate(ctx);
@@ -600,6 +649,22 @@ public sealed class BinaryExpr(string op, StExpr left, StExpr right) : StExpr
 
 public sealed class FuncCallExpr(string funcName, List<StExpr> args, int line, int col) : StExpr
 {
+    public override StDataType? InferType(IReadOnlyDictionary<string, StValue> variables) =>
+        funcName.ToUpperInvariant() switch
+        {
+            "SQRT" or "SIN" or "COS" or "SCALE" or "INT_TO_REAL" or "DINT_TO_REAL" => StDataType.Real,
+            "REAL_TO_INT" => StDataType.Int,
+            "REAL_TO_DINT" or "TIME_TO_DINT" => StDataType.DInt,
+            "BOOL_TO_INT" => StDataType.Int,
+            "INT_TO_BOOL" => StDataType.Bool,
+            "DINT_TO_TIME" => StDataType.Time,
+            "ABS" when args.Count > 0 => args[0].InferType(variables),
+            "MIN" or "MAX" or "LIMIT" when args.Any(argument => argument.InferType(variables) == StDataType.Real) => StDataType.Real,
+            "MIN" or "MAX" or "LIMIT" => StDataType.DInt,
+            "SEL" when args.Count > 2 => args[2].InferType(variables),
+            _ => null
+        };
+
     public override StValue Evaluate(ExecContext ctx)
     {
         string fn = funcName.ToUpperInvariant();
@@ -1072,10 +1137,11 @@ public sealed class ControlFlowStmt(bool isReturn) : StStmt
 
 #endregion
 
-public sealed class StRuntimeException(int line, int column, string message) : Exception(message)
+public sealed class StRuntimeException(int line, int column, string message, int length = 1) : Exception(message)
 {
     public int Line { get; } = line;
     public int Column { get; } = column;
+    public int Length { get; } = Math.Max(1, length);
 }
 
 #region Lexer & Parser
@@ -1152,19 +1218,19 @@ public static class StCompiler
         }
         catch (StRuntimeException ex)
         {
-            diagnostics.Add(new CompileDiagnostic(ex.Line, ex.Column, ex.Message));
+            diagnostics.Add(new CompileDiagnostic(ex.Line, ex.Column, ex.Length, CompileDiagnosticSeverity.Error, ex.Message));
             return (null, diagnostics);
         }
 
         try
         {
-            var parser = new Parser(tokens);
+            var parser = new Parser(tokens, diagnostics);
             var program = parser.ParseProgram();
             return (program, diagnostics);
         }
         catch (StRuntimeException ex)
         {
-            diagnostics.Add(new CompileDiagnostic(ex.Line, ex.Column, ex.Message));
+            diagnostics.Add(new CompileDiagnostic(ex.Line, ex.Column, ex.Length, CompileDiagnosticSeverity.Error, ex.Message));
             return (null, diagnostics);
         }
     }
@@ -1190,6 +1256,7 @@ public static class StCompiler
 
             if (c == '(' && i + 1 < src.Length && src[i + 1] == '*')
             {
+                int start = i;
                 int startLine = line, startCol = col;
                 i += 2; col += 2;
                 bool closed = false;
@@ -1205,7 +1272,7 @@ public static class StCompiler
                     else { i++; col++; }
                 }
                 if (!closed)
-                    throw new StRuntimeException(startLine, startCol, "Unterminated (* ... *) comment.");
+                    throw new StRuntimeException(startLine, startCol, "Unterminated (* ... *) comment.", Math.Max(1, i - start));
                 continue;
             }
 
@@ -1220,21 +1287,21 @@ public static class StCompiler
                 string raw = src[start..i];
                 var m = DirectAddrRegex.Match(raw);
                 if (!m.Success)
-                    throw new StRuntimeException(line, startCol, $"Invalid direct address '{raw}'. Expected format like %IX0.0, %QX0.0, %IW0, or %QW0.");
+                    throw new StRuntimeException(line, startCol, $"Invalid direct address '{raw}'. Expected format like %IX0.0, %QX0.0, %IW0, or %QW0.", raw.Length);
 
                 string area = m.Groups[1].Value.ToUpperInvariant();
                 if (!int.TryParse(m.Groups[2].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int idx) ||
                     (m.Groups[3].Success && !int.TryParse(m.Groups[3].Value, NumberStyles.None, CultureInfo.InvariantCulture, out _)))
-                    throw new StRuntimeException(line, startCol, $"Direct address '{raw}' exceeds the supported address range.");
+                    throw new StRuntimeException(line, startCol, $"Direct address '{raw}' exceeds the supported address range.", raw.Length);
                 int bit = m.Groups[3].Success
                     ? int.Parse(m.Groups[3].Value, NumberStyles.None, CultureInfo.InvariantCulture)
                     : 0;
 
                 if (area is "IX" or "QX" && bit > 7)
-                    throw new StRuntimeException(line, startCol, $"Invalid bit offset '.{bit}' in '{raw}'. Bit index must be 0..7.");
+                    throw new StRuntimeException(line, startCol, $"Invalid bit offset '.{bit}' in '{raw}'. Bit index must be 0..7.", raw.Length);
 
                 var addr = new DirectAddress(area, idx, bit);
-                ValidateHardwareBounds(addr, hardware, line, startCol);
+                ValidateHardwareBounds(addr, hardware, line, startCol, raw.Length);
 
                 tokens.Add(new Token(TokenKind.DirectAddress, raw, line, startCol, Address: addr));
                 continue;
@@ -1250,7 +1317,7 @@ public static class StCompiler
                 string raw = src[start..i];
                 var m = TimeRegex.Match(raw);
                 if (!m.Success)
-                    throw new StRuntimeException(line, startCol, $"Invalid TIME literal '{raw}'. Example: T#5s or T#250ms.");
+                    throw new StRuntimeException(line, startCol, $"Invalid TIME literal '{raw}'. Example: T#5s or T#250ms.", raw.Length);
 
                 long ms;
                 try
@@ -1263,7 +1330,7 @@ public static class StCompiler
                 }
                 catch (OverflowException)
                 {
-                    throw new StRuntimeException(line, startCol, $"TIME literal '{raw}' exceeds the supported duration range.");
+                    throw new StRuntimeException(line, startCol, $"TIME literal '{raw}' exceeds the supported duration range.", raw.Length);
                 }
 
                 tokens.Add(new Token(TokenKind.TimeLiteral, raw, line, startCol, IntVal: ms));
@@ -1300,13 +1367,13 @@ public static class StCompiler
                 {
                     if (!double.TryParse(raw, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out double dv) ||
                         !double.IsFinite(dv))
-                        throw new StRuntimeException(line, startCol, $"REAL literal '{raw}' is outside the supported numeric range.");
+                        throw new StRuntimeException(line, startCol, $"REAL literal '{raw}' is outside the supported numeric range.", raw.Length);
                     tokens.Add(new Token(TokenKind.RealLiteral, raw, line, startCol, RealVal: dv));
                 }
                 else
                 {
                     if (!long.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out long iv))
-                        throw new StRuntimeException(line, startCol, $"Integer literal '{raw}' is outside the supported numeric range.");
+                        throw new StRuntimeException(line, startCol, $"Integer literal '{raw}' is outside the supported numeric range.", raw.Length);
                     tokens.Add(new Token(TokenKind.IntLiteral, raw, line, startCol, IntVal: iv));
                 }
                 continue;
@@ -1359,14 +1426,14 @@ public static class StCompiler
                 continue;
             }
 
-            throw new StRuntimeException(line, col, $"Unexpected character '{c}'.");
+            throw new StRuntimeException(line, col, $"Unexpected character '{c}'.", 1);
         }
 
         tokens.Add(new Token(TokenKind.Eof, "", line, col));
         return tokens;
     }
 
-    private static void ValidateHardwareBounds(DirectAddress addr, PlcHardwareProfile? hw, int line, int col)
+    private static void ValidateHardwareBounds(DirectAddress addr, PlcHardwareProfile? hw, int line, int col, int length)
     {
         if (hw == null || !hw.EnforceIoBounds) return;
 
@@ -1374,16 +1441,20 @@ public static class StCompiler
         {
             case "IX" when addr.FlatBitIndex >= hw.DigitalInputCount:
                 throw new StRuntimeException(line, col,
-                    $"Hardware Error: {addr} exceeds {hw.ProfileName} limit of {hw.DigitalInputCount} digital inputs (%IX0.0 .. {hw.FormatMaxDigitalInput()}).");
+                    $"Hardware Error: {addr} exceeds {hw.ProfileName} limit of {hw.DigitalInputCount} digital inputs (%IX0.0 .. {hw.FormatMaxDigitalInput()}).",
+                    length);
             case "QX" when addr.FlatBitIndex >= hw.DigitalOutputCount:
                 throw new StRuntimeException(line, col,
-                    $"Hardware Error: {addr} exceeds {hw.ProfileName} limit of {hw.DigitalOutputCount} digital outputs (%QX0.0 .. {hw.FormatMaxDigitalOutput()}).");
+                    $"Hardware Error: {addr} exceeds {hw.ProfileName} limit of {hw.DigitalOutputCount} digital outputs (%QX0.0 .. {hw.FormatMaxDigitalOutput()}).",
+                    length);
             case "IW" when addr.Index >= hw.AnalogInputCount:
                 throw new StRuntimeException(line, col,
-                    $"Hardware Error: {addr} exceeds {hw.ProfileName} limit of {hw.AnalogInputCount} analog inputs.");
+                    $"Hardware Error: {addr} exceeds {hw.ProfileName} limit of {hw.AnalogInputCount} analog inputs.",
+                    length);
             case "QW" when addr.Index >= hw.AnalogOutputCount:
                 throw new StRuntimeException(line, col,
-                    $"Hardware Error: {addr} exceeds {hw.ProfileName} limit of {hw.AnalogOutputCount} analog outputs.");
+                    $"Hardware Error: {addr} exceeds {hw.ProfileName} limit of {hw.AnalogOutputCount} analog outputs.",
+                    length);
         }
     }
 
@@ -1396,11 +1467,12 @@ public static class StCompiler
         return checked(value * multiplier);
     }
 
-    private sealed class Parser(List<Token> tokens)
+    private sealed class Parser(List<Token> tokens, List<CompileDiagnostic> diagnostics)
     {
         private int _pos;
         private readonly Dictionary<string, StRoutineDefinition> _functionBlocks = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, StRoutineDefinition> _functions = new(StringComparer.OrdinalIgnoreCase);
+        private IReadOnlyDictionary<string, StValue> _scopeVariables = new Dictionary<string, StValue>(StringComparer.OrdinalIgnoreCase);
 
         private Token Current => _pos < tokens.Count ? tokens[_pos] : tokens[^1];
         private Token Peek(int offset = 1) => (_pos + offset) < tokens.Count ? tokens[_pos + offset] : tokens[^1];
@@ -1418,17 +1490,21 @@ public static class StCompiler
         private void ExpectKeyword(string kw)
         {
             if (!MatchKeyword(kw))
-                throw new StRuntimeException(Current.Line, Current.Column, $"Expected '{kw}', found '{Current.Text}'.");
+                throw new StRuntimeException(Current.Line, Current.Column,
+                    $"Expected '{kw}' to complete this construct, but found '{DisplayToken(Current)}'.", Math.Max(1, Current.Text.Length));
         }
 
         private Token Expect(TokenKind kind, string expectedDesc)
         {
             if (Current.Kind != kind)
-                throw new StRuntimeException(Current.Line, Current.Column, $"Expected {expectedDesc}, found '{Current.Text}'.");
+                throw new StRuntimeException(Current.Line, Current.Column,
+                    $"Expected {expectedDesc}, but found '{DisplayToken(Current)}'.", Math.Max(1, Current.Text.Length));
             var t = Current;
             _pos++;
             return t;
         }
+
+        private static string DisplayToken(Token token) => token.Kind == TokenKind.Eof ? "end of file" : token.Text;
 
         public StRuntimeProgram ParseProgram()
         {
@@ -1450,6 +1526,7 @@ public static class StCompiler
             foreach (var (name, definition) in _functions)
                 program.Functions.Add(name, definition);
 
+            _scopeVariables = program.Variables;
             while (IsKeyword("VAR") || IsKeyword("VAR_INPUT") || IsKeyword("VAR_OUTPUT") || IsKeyword("VAR_GLOBAL") || IsKeyword("VAR_RETAIN"))
             {
                 bool isRetain = IsKeyword("VAR_RETAIN");
@@ -1488,6 +1565,7 @@ public static class StCompiler
 
             var routine = new StRoutineDefinition(nameToken.Text, isFunction, returnType);
             var variables = new StRuntimeProgram();
+            _scopeVariables = variables.Variables;
             while (IsKeyword("VAR") || IsKeyword("VAR_INPUT") || IsKeyword("VAR_OUTPUT") ||
                    IsKeyword("VAR_GLOBAL") || IsKeyword("VAR_RETAIN"))
             {
@@ -1512,6 +1590,7 @@ public static class StCompiler
             if (isFunction && !routine.Variables.ContainsKey(routine.Name))
                 routine.Variables.Add(routine.Name, new StValue(returnType!.Value));
 
+            _scopeVariables = routine.Variables;
             string endKeyword = isFunction ? "END_FUNCTION" : "END_FUNCTION_BLOCK";
             while (Current.Kind != TokenKind.Eof && !IsKeyword(endKeyword))
                 routine.Statements.Add(ParseStatement());
@@ -1519,7 +1598,8 @@ public static class StCompiler
 
             var destination = isFunction ? _functions : _functionBlocks;
             if (!destination.TryAdd(routine.Name, routine))
-                throw new StRuntimeException(nameToken.Line, nameToken.Column, $"Duplicate routine definition '{routine.Name}'.");
+                throw new StRuntimeException(nameToken.Line, nameToken.Column,
+                    $"Duplicate routine definition '{routine.Name}'.", nameToken.Text.Length);
         }
 
         private void ParseVarDeclaration(StRuntimeProgram program, bool isRetain)
@@ -1556,7 +1636,8 @@ public static class StCompiler
                 if (lowerBound < int.MinValue || lowerBound > int.MaxValue ||
                     upperBound < int.MinValue || upperBound > int.MaxValue ||
                     upperBound < lowerBound || upperBound - lowerBound >= 65_536)
-                    throw new StRuntimeException(typeTok.Line, typeTok.Column, "ARRAY bounds must be ordered and contain at most 65,536 elements.");
+                    throw new StRuntimeException(typeTok.Line, typeTok.Column,
+                        "ARRAY bounds must be ordered and contain at most 65,536 elements.", typeTok.Text.Length);
                 arrayLowerBound = (int)lowerBound;
                 arrayUpperBound = (int)upperBound;
                 dataType = StDataType.Array;
@@ -1578,10 +1659,13 @@ public static class StCompiler
             Expect(TokenKind.Semi, "';'");
 
             var dummyCtx = new ExecContext(program, new IoImage(), 0);
+            if (initExpr != null)
+                WarnTypeMismatch(names[0], dataType, initExpr.InferType(_scopeVariables), "initializer", initExpr);
+
             foreach (var n in names)
             {
                 if (program.Variables.ContainsKey(n.Text))
-                    throw new StRuntimeException(n.Line, n.Column, $"Duplicate variable declaration '{n.Text}'.");
+                    throw new StRuntimeException(n.Line, n.Column, $"Duplicate variable declaration '{n.Text}'.", n.Text.Length);
 
                 StValue val;
                 if (dataType == StDataType.UserDefined)
@@ -1643,11 +1727,19 @@ public static class StCompiler
             "RS" => StDataType.Rs,
             "SR" => StDataType.Sr,
             "PID" => StDataType.Pid,
-            _ => throw new StRuntimeException(tok.Line, tok.Column, $"Unknown type '{tok.Text}'.")
+            _ => throw new StRuntimeException(tok.Line, tok.Column, $"Unknown type '{tok.Text}'.", tok.Text.Length)
         };
 
         private StStmt ParseStatement()
         {
+            if (IsKeyword("VAR") || IsKeyword("VAR_INPUT") || IsKeyword("VAR_OUTPUT") ||
+                IsKeyword("VAR_GLOBAL") || IsKeyword("VAR_RETAIN"))
+            {
+                throw new StRuntimeException(Current.Line, Current.Column,
+                    "Variable declarations belong in a VAR...END_VAR block before executable statements.",
+                    Current.Text.Length);
+            }
+
             if (IsKeyword("IF")) return ParseIf();
             if (IsKeyword("CASE")) return ParseCase();
             if (IsKeyword("FOR")) return ParseFor();
@@ -1672,12 +1764,31 @@ public static class StCompiler
                 Expect(TokenKind.Assign, "':='");
                 var rhs = ParseExpression();
                 Expect(TokenKind.Semi, "';'");
+                var targetType = addrTok.Address!.Value.Area is "IX" or "QX" ? StDataType.Bool : StDataType.Int;
+                WarnTypeMismatch(addrTok, targetType, rhs.InferType(_scopeVariables),
+                    $"direct address '{addrTok.Text}'", rhs);
                 return new AssignStmt(null, null, null, addrTok.Address, rhs, addrTok.Line, addrTok.Column);
             }
 
             var idTok = Expect(TokenKind.Identifier, "statement");
+            if (Current.Kind != TokenKind.LParen &&
+                !_scopeVariables.ContainsKey(idTok.Text) &&
+                IsFunctionBlockTypeName(idTok.Text))
+            {
+                throw new StRuntimeException(idTok.Line, idTok.Column,
+                    $"'{idTok.Text}' is a Function Block type, not an instance. Declare an instance in a VAR...END_VAR block, then call that instance.",
+                    idTok.Text.Length);
+            }
+
             if (Current.Kind == TokenKind.LParen)
             {
+                if (!_scopeVariables.TryGetValue(idTok.Text, out var functionBlock) || functionBlock.Members == null)
+                {
+                    throw new StRuntimeException(idTok.Line, idTok.Column,
+                        $"'{idTok.Text}' is not a declared Function Block instance. Declare it in a VAR...END_VAR block using a supported function-block type, such as RS or TON.",
+                        idTok.Text.Length);
+                }
+
                 _pos++;
                 var args = new List<(string?, StExpr)>();
                 if (Current.Kind != TokenKind.RParen)
@@ -1685,12 +1796,25 @@ public static class StCompiler
                     while (true)
                     {
                         string? paramName = null;
+                        StValue? parameterTarget = null;
+                        Token? parameterToken = null;
                         if (Current.Kind == TokenKind.Identifier && Peek().Kind == TokenKind.Assign)
                         {
+                            parameterToken = Current;
                             paramName = Current.Text;
+                            if (!functionBlock.Members.TryGetValue(paramName, out parameterTarget))
+                            {
+                                throw new StRuntimeException(Current.Line, Current.Column,
+                                    $"Function Block '{idTok.Text}' has no pin named '{paramName}'. Check the pin names for its declared type.",
+                                    Current.Text.Length);
+                            }
                             _pos += 2;
                         }
-                        args.Add((paramName, ParseExpression()));
+                        var argument = ParseExpression();
+                        if (parameterTarget != null && parameterToken is { } pinToken)
+                            WarnTypeMismatch(pinToken, parameterTarget.Type, argument.InferType(_scopeVariables),
+                                $"input '{paramName}' of '{idTok.Text}'", argument);
+                        args.Add((paramName, argument));
                         if (Current.Kind == TokenKind.Comma) _pos++;
                         else break;
                     }
@@ -1718,8 +1842,118 @@ public static class StCompiler
             Expect(TokenKind.Assign, "':='");
             var expr = ParseExpression();
             Expect(TokenKind.Semi, "';'");
+            if (!_scopeVariables.TryGetValue(idTok.Text, out var target))
+            {
+                throw new StRuntimeException(idTok.Line, idTok.Column,
+                    $"Undefined variable '{idTok.Text}'. Declare it in a VAR...END_VAR block before assigning to it.",
+                    idTok.Text.Length);
+            }
+
+            if (member != null)
+            {
+                if (target.Members == null || !target.Members.TryGetValue(member, out var memberTarget))
+                {
+                    throw new StRuntimeException(idTok.Line, idTok.Column,
+                        $"'{idTok.Text}' has no member '{member}'. Check the declared type and member name.",
+                        idTok.Text.Length);
+                }
+                WarnTypeMismatch(idTok, memberTarget.Type, expr.InferType(_scopeVariables),
+                    $"member '{idTok.Text}.{member}'", expr);
+            }
+            else if (indexExpr != null)
+            {
+                if (target.Type != StDataType.Array)
+                {
+                    throw new StRuntimeException(idTok.Line, idTok.Column,
+                        $"'{idTok.Text}' is not an ARRAY and cannot be indexed.",
+                        idTok.Text.Length);
+                }
+                WarnTypeMismatch(idTok, target.ArrayElementType, expr.InferType(_scopeVariables),
+                    $"element of '{idTok.Text}'", expr);
+            }
+            else
+            {
+                WarnTypeMismatch(idTok, target.Type, expr.InferType(_scopeVariables),
+                    $"variable '{idTok.Text}'", expr);
+            }
+
             return new AssignStmt(idTok.Text, member, indexExpr, null, expr, idTok.Line, idTok.Column);
         }
+
+        private void WarnTypeMismatch(
+            Token location,
+            StDataType targetType,
+            StDataType? sourceType,
+            string context,
+            StExpr? expression = null)
+        {
+            if (sourceType == null || !IsTypeMismatch(targetType, sourceType.Value, expression))
+                return;
+
+            diagnostics.Add(new CompileDiagnostic(
+                location.Line,
+                location.Column,
+                Math.Max(1, location.Text.Length),
+                CompileDiagnosticSeverity.Warning,
+                $"Type mismatch: {context} expects {targetType}, but the expression is {sourceType.Value}. The implicit conversion may change or discard the value."));
+        }
+
+        private static bool IsTypeMismatch(StDataType target, StDataType source, StExpr? expression)
+        {
+            if (target == source)
+                return false;
+
+            bool targetBoolean = target == StDataType.Bool;
+            bool sourceBoolean = source == StDataType.Bool;
+            if (targetBoolean != sourceBoolean)
+                return true;
+
+            bool targetTime = target == StDataType.Time;
+            bool sourceTime = source == StDataType.Time;
+            if (targetTime != sourceTime)
+                return true;
+
+            bool targetNumeric = target is StDataType.Int or StDataType.DInt or StDataType.UInt or StDataType.Word or StDataType.Real;
+            bool sourceNumeric = source is StDataType.Int or StDataType.DInt or StDataType.UInt or StDataType.Word or StDataType.Real;
+            if (targetNumeric && sourceNumeric)
+            {
+                if (source == StDataType.DInt &&
+                    target is StDataType.Int or StDataType.UInt or StDataType.Word &&
+                    TryGetIntegerConstant(expression, out long constant) &&
+                    IsIntegerValueInRange(target, constant))
+                    return false;
+
+                return source == StDataType.Real && target != StDataType.Real ||
+                       (target is StDataType.Int or StDataType.UInt or StDataType.Word) && source == StDataType.DInt;
+            }
+
+            return true;
+        }
+
+        private static bool TryGetIntegerConstant(StExpr? expression, out long value)
+        {
+            if (expression is LiteralExpr { Value.Type: not StDataType.Real } literal)
+            {
+                value = literal.Value.AsLong();
+                return true;
+            }
+            if (expression is UnaryExpr { Operator: "-" } unary &&
+                TryGetIntegerConstant(unary.Operand, out long operand))
+            {
+                value = -operand;
+                return true;
+            }
+
+            value = 0;
+            return false;
+        }
+
+        private static bool IsIntegerValueInRange(StDataType target, long value) => target switch
+        {
+            StDataType.Int => value is >= short.MinValue and <= short.MaxValue,
+            StDataType.UInt or StDataType.Word => value is >= ushort.MinValue and <= ushort.MaxValue,
+            _ => true
+        };
 
         private IfStmt ParseIf()
         {
@@ -1727,7 +1961,9 @@ public static class StCompiler
             int branchLine = Current.Line;
             ExpectKeyword("IF");
 
+            var conditionToken = Current;
             var cond = ParseExpression();
+            WarnTypeMismatch(conditionToken, StDataType.Bool, cond.InferType(_scopeVariables), "IF condition", cond);
             ExpectKeyword("THEN");
             var body = ParseBlockUntil("ELSIF", "ELSE", "END_IF");
             branches.Add((cond, body, branchLine));
@@ -1736,7 +1972,9 @@ public static class StCompiler
             {
                 branchLine = Current.Line;
                 _pos++;
+                conditionToken = Current;
                 var c = ParseExpression();
+                WarnTypeMismatch(conditionToken, StDataType.Bool, c.InferType(_scopeVariables), "ELSIF condition", c);
                 ExpectKeyword("THEN");
                 var b = ParseBlockUntil("ELSIF", "ELSE", "END_IF");
                 branches.Add((c, b, branchLine));
@@ -1759,7 +1997,9 @@ public static class StCompiler
         private CaseStmt ParseCase()
         {
             ExpectKeyword("CASE");
+            var selectorToken = Current;
             var selector = ParseExpression();
+            WarnTypeMismatch(selectorToken, StDataType.DInt, selector.InferType(_scopeVariables), "CASE selector", selector);
             ExpectKeyword("OF");
 
             var cases = new List<(List<long>, List<StStmt>, int)>();
@@ -1825,7 +2065,15 @@ public static class StCompiler
         {
             var forTok = Current;
             ExpectKeyword("FOR");
-            string varName = Expect(TokenKind.Identifier, "loop variable").Text;
+            var loopVariable = Expect(TokenKind.Identifier, "loop variable");
+            string varName = loopVariable.Text;
+            if (!_scopeVariables.TryGetValue(varName, out var loopValue))
+            {
+                throw new StRuntimeException(loopVariable.Line, loopVariable.Column,
+                    $"Undefined FOR loop variable '{varName}'. Declare it in a VAR...END_VAR block before the loop.",
+                    loopVariable.Text.Length);
+            }
+            WarnTypeMismatch(loopVariable, StDataType.DInt, loopValue.Type, $"FOR loop variable '{varName}'");
             Expect(TokenKind.Assign, "':='");
             var start = ParseExpression();
             ExpectKeyword("TO");
@@ -1842,7 +2090,9 @@ public static class StCompiler
         {
             var tok = Current;
             ExpectKeyword("WHILE");
+            var conditionToken = Current;
             var cond = ParseExpression();
+            WarnTypeMismatch(conditionToken, StDataType.Bool, cond.InferType(_scopeVariables), "WHILE condition", cond);
             ExpectKeyword("DO");
             var body = ParseBlockUntil("END_WHILE");
             ExpectKeyword("END_WHILE");
@@ -1856,7 +2106,9 @@ public static class StCompiler
             ExpectKeyword("REPEAT");
             var body = ParseBlockUntil("UNTIL");
             ExpectKeyword("UNTIL");
+            var conditionToken = Current;
             var cond = ParseExpression();
+            WarnTypeMismatch(conditionToken, StDataType.Bool, cond.InferType(_scopeVariables), "UNTIL condition", cond);
             ExpectKeyword("END_REPEAT");
             Expect(TokenKind.Semi, "';'");
             return new RepeatStmt(body, cond, tok.Line, tok.Column);
@@ -1995,28 +2247,74 @@ public static class StCompiler
                         }
                     }
                     Expect(TokenKind.RParen, "')'");
+                    if (!_functions.ContainsKey(tok.Text) && !IsBuiltInFunction(tok.Text))
+                    {
+                        throw new StRuntimeException(tok.Line, tok.Column,
+                            $"Unknown function '{tok.Text}'. Check the function name or declare it with a FUNCTION block.",
+                            tok.Text.Length);
+                    }
                     return new FuncCallExpr(tok.Text, args, tok.Line, tok.Column);
+                }
+
+                if (!_scopeVariables.TryGetValue(tok.Text, out var variable))
+                {
+                    string message = IsFunctionBlockTypeName(tok.Text)
+                        ? $"'{tok.Text}' is a Function Block type, not a variable. Declare an instance in a VAR...END_VAR block before using it."
+                        : $"Undefined variable '{tok.Text}'. Declare it in a VAR...END_VAR block before using it.";
+                    throw new StRuntimeException(tok.Line, tok.Column,
+                        message,
+                        tok.Text.Length);
                 }
 
                 StExpr? indexExpr = null;
                 if (Current.Kind == TokenKind.LBracket)
                 {
+                    if (variable.Type != StDataType.Array)
+                    {
+                        throw new StRuntimeException(tok.Line, tok.Column,
+                            $"'{tok.Text}' is not an ARRAY and cannot be indexed.",
+                            tok.Text.Length);
+                    }
                     _pos++;
                     indexExpr = ParseExpression();
                     Expect(TokenKind.RBracket, "']'");
+                }
+                else if (variable.Type == StDataType.Array)
+                {
+                    throw new StRuntimeException(tok.Line, tok.Column,
+                        $"ARRAY '{tok.Text}' must be accessed with an index.",
+                        tok.Text.Length);
                 }
 
                 string? member = null;
                 if (Current.Kind == TokenKind.Dot)
                 {
                     _pos++;
-                    member = Expect(TokenKind.Identifier, "member name").Text;
+                    var memberToken = Expect(TokenKind.Identifier, "member name");
+                    member = memberToken.Text;
+                    if (variable.Members == null || !variable.Members.ContainsKey(member))
+                    {
+                        throw new StRuntimeException(memberToken.Line, memberToken.Column,
+                            $"'{tok.Text}' has no member '{member}'. Check the declared type and member name.",
+                            memberToken.Text.Length);
+                    }
                 }
                 return new VarAccessExpr(tok.Text, member, indexExpr, tok.Line, tok.Column);
             }
 
-            throw new StRuntimeException(tok.Line, tok.Column, $"Unexpected token '{tok.Text}' in expression.");
+            throw new StRuntimeException(tok.Line, tok.Column,
+                $"Expected an expression (variable, literal, or parenthesized expression), but found '{DisplayToken(tok)}'.",
+                Math.Max(1, tok.Text.Length));
         }
+
+        private static bool IsBuiltInFunction(string name) => name.ToUpperInvariant() is
+            "ABS" or "SQRT" or "SIN" or "COS" or "MIN" or "MAX" or "LIMIT" or "SCALE" or "SEL" or
+            "INT_TO_REAL" or "DINT_TO_REAL" or "REAL_TO_INT" or "REAL_TO_DINT" or "BOOL_TO_INT" or
+            "INT_TO_BOOL" or "TIME_TO_DINT" or "DINT_TO_TIME";
+
+        private bool IsFunctionBlockTypeName(string name) =>
+            _functionBlocks.ContainsKey(name) || name.ToUpperInvariant() is
+                "TON" or "TOF" or "TP" or "CTU" or "CTD" or "R_TRIG" or "F_TRIG" or "RS" or "SR" or "PID";
     }
 }
 

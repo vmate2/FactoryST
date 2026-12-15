@@ -10,8 +10,8 @@ namespace FactoryST;
 
 internal static class UpdateChecker
 {
-    private const string VersionUrl = "https://trefortdok.hu/factoryST/currentVersion";
-    private const string DownloadUrl = "https://trefortdok.hu/factoryST/download";
+    private const string VersionUrl = "https://trefortdok.hu/factoryst/version";
+    private const string DownloadUrl = "https://trefortdok.hu/factoryst/download";
     private static readonly HttpClient HttpClient = new(new HttpClientHandler
     {
         AllowAutoRedirect = false

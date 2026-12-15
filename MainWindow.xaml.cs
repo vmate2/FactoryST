@@ -5,6 +5,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -24,6 +25,24 @@ namespace FactoryST;
 
 public partial class MainWindow : Window
 {
+    private const byte VirtualKeyF5 = 0x74;
+    private const uint KeyboardKeyUp = 0x0002;
+    private const int ShowWindowRestore = 9;
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetForegroundWindow(IntPtr windowHandle);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ShowWindow(IntPtr windowHandle, int command);
+
+    [DllImport("user32.dll")]
+    private static extern void keybd_event(byte virtualKey, byte scanCode, uint flags, UIntPtr extraInfo);
+
     private readonly ModbusTcpClient _modbus = new();
     private readonly IoImage _io = new();
     private readonly object _runtimeLock = new();
@@ -40,11 +59,14 @@ public partial class MainWindow : Window
     private readonly ToolTip _hoverTooltip = new();
     private readonly DispatcherTimer _uiRefreshTimer;
     private readonly DispatcherTimer _liveCompileTimer;
+    private readonly DispatcherTimer _factoryIoSyncTimer;
     private readonly SearchHighlightRenderer _searchRenderer;
     private readonly OccurrenceHighlightRenderer _occurrenceRenderer;
     private readonly ActiveBranchRenderer _activeBranchRenderer;
     private readonly CompileErrorRenderer _compileErrorRenderer;
+    private readonly VariableStateColorizer _variableStateColorizer = new();
     private readonly List<TrendSample> _trendSamples = [];
+    private readonly List<DiagEntry> _compileDiagnosticEntries = [];
 
     private List<(int Offset, int Length)> _findMatches = [];
     private int _currentMatchIndex = -1;
@@ -52,6 +74,9 @@ public partial class MainWindow : Window
     private string? _currentFilePath;
     private bool _isDirty;
     private bool _suppressDirtyTracking;
+    private bool _factoryIoSyncBusy;
+    private bool _factoryIoReady;
+    private string? _lastFactoryIoSyncError;
 
     private double _lastLogicMs;
     private double _lastModbusMs;
@@ -66,6 +91,9 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
 
+        _factoryIoSyncTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _factoryIoSyncTimer.Tick += FactoryIoSyncTimer_Tick;
+
         _liveCompileTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
         _liveCompileTimer.Tick += (_, _) => RunLiveCompileCheck();
 
@@ -77,6 +105,7 @@ public partial class MainWindow : Window
         _occurrenceRenderer = new OccurrenceHighlightRenderer();
         _activeBranchRenderer = new ActiveBranchRenderer();
         _compileErrorRenderer = new CompileErrorRenderer();
+        CodeEditor.TextArea.TextView.LineTransformers.Add(_variableStateColorizer);
         CodeEditor.TextArea.TextView.BackgroundRenderers.Add(_searchRenderer);
         CodeEditor.TextArea.TextView.BackgroundRenderers.Add(_occurrenceRenderer);
         CodeEditor.TextArea.TextView.BackgroundRenderers.Add(_activeBranchRenderer);
@@ -123,12 +152,14 @@ public partial class MainWindow : Window
         _uiRefreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
         _uiRefreshTimer.Tick += (_, _) => RefreshLiveUi();
         _uiRefreshTimer.Start();
+        _factoryIoSyncTimer.Start();
     }
 
     protected override void OnClosed(EventArgs e)
     {
         _liveCompileTimer.Stop();
         _uiRefreshTimer.Stop();
+        _factoryIoSyncTimer.Stop();
         _sceneWatcher?.Dispose();
         StopPlcLoop();
         _modbus.Dispose();
@@ -161,15 +192,18 @@ public partial class MainWindow : Window
 
         var (_, diagnostics) = StCompiler.Compile(CodeEditor.Text, _hardwareProfile);
         UpdateCompileErrorMarkers(diagnostics);
-        if (diagnostics.Count == 0)
-        {
-            EditorCheckStatus.Text = "Live syntax check: no errors";
-            EditorCheckStatus.Foreground = new SolidColorBrush(Color.FromRgb(134, 239, 172));
-            return;
-        }
+        ShowCompileDiagnostics(diagnostics);
 
-        EditorCheckStatus.Text = $"Live syntax check: {diagnostics.Count} error(s)";
-        EditorCheckStatus.Foreground = new SolidColorBrush(Color.FromRgb(252, 165, 165));
+        int errorCount = diagnostics.Count(diagnostic => diagnostic.Severity == CompileDiagnosticSeverity.Error);
+        int warningCount = diagnostics.Count(diagnostic => diagnostic.Severity == CompileDiagnosticSeverity.Warning);
+        EditorCheckStatus.Text = errorCount == 0
+            ? warningCount == 0 ? "Live check: no issues" : $"Live check: {warningCount} warning(s)"
+            : $"Live check: {errorCount} error(s), {warningCount} warning(s)";
+        EditorCheckStatus.Foreground = errorCount > 0
+            ? new SolidColorBrush(Color.FromRgb(252, 165, 165))
+            : warningCount > 0
+                ? new SolidColorBrush(Color.FromRgb(229, 192, 123))
+                : new SolidColorBrush(Color.FromRgb(134, 239, 172));
     }
 
     private void UpdateCompileErrorMarkers(IEnumerable<CompileDiagnostic> diagnostics)
@@ -181,43 +215,58 @@ public partial class MainWindow : Window
                 continue;
 
             var line = CodeEditor.Document.GetLineByNumber(diagnostic.Line);
-            if (line.Length == 0 && line.LineNumber > 1)
-                line = CodeEditor.Document.GetLineByNumber(line.LineNumber - 1);
-            if (line.Length == 0)
-                continue;
+            int startOffset = line.Offset + Math.Clamp(diagnostic.Column - 1, 0, line.Length);
+            int length = Math.Min(diagnostic.Length, CodeEditor.Document.TextLength - startOffset);
+            if (length <= 0)
+            {
+                int endOffset = startOffset;
+                while (endOffset > 0 && char.IsWhiteSpace(CodeEditor.Document.GetCharAt(endOffset - 1)))
+                    endOffset--;
+                if (endOffset == 0)
+                    continue;
 
-            string lineText = CodeEditor.Document.GetText(line);
-            int column = Math.Clamp(diagnostic.Column - 1, 0, line.Length - 1);
-            while (column < line.Length && char.IsWhiteSpace(lineText[column]))
-                column++;
-            if (column >= line.Length)
-            {
-                column = line.Length - 1;
-                while (column > 0 && char.IsWhiteSpace(lineText[column]))
-                    column--;
-            }
-
-            int endColumn = column + 1;
-            if (IsIdentChar(lineText[column]))
-            {
-                while (endColumn < line.Length && IsIdentChar(lineText[endColumn]))
-                    endColumn++;
-            }
-            else if (lineText[column] == '%')
-            {
-                while (endColumn < line.Length && (char.IsLetterOrDigit(lineText[endColumn]) || lineText[endColumn] == '.'))
-                    endColumn++;
+                int tokenStart = endOffset - 1;
+                if (IsIdentChar(CodeEditor.Document.GetCharAt(tokenStart)))
+                {
+                    while (tokenStart > 0 && IsIdentChar(CodeEditor.Document.GetCharAt(tokenStart - 1)))
+                        tokenStart--;
+                }
+                length = endOffset - tokenStart;
+                startOffset = tokenStart;
             }
 
             _compileErrorRenderer.Errors.Add(new CompileErrorMarker(
-                line.Offset + column,
-                endColumn - column,
+                startOffset,
+                length,
                 diagnostic.Line,
                 diagnostic.Column,
-                diagnostic.Message));
+                diagnostic.Message,
+                diagnostic.Severity));
         }
 
         CodeEditor.TextArea.TextView.InvalidateLayer(KnownLayer.Selection);
+    }
+
+    private void ShowCompileDiagnostics(IReadOnlyCollection<CompileDiagnostic> diagnostics)
+    {
+        foreach (var previous in _compileDiagnosticEntries)
+            DiagnosticsList.Items.Remove(previous);
+        _compileDiagnosticEntries.Clear();
+
+        foreach (var diagnostic in diagnostics
+                     .OrderByDescending(item => item.Severity)
+                     .ThenByDescending(item => item.Line)
+                     .ThenByDescending(item => item.Column))
+        {
+            string severity = diagnostic.Severity == CompileDiagnosticSeverity.Error ? "Error" : "Warning";
+            var entry = new DiagEntry(
+                diagnostic.Line,
+                diagnostic.Column,
+                $"[{severity}] (Ln {diagnostic.Line}, Col {diagnostic.Column}): {diagnostic.Message}",
+                diagnostic.Severity);
+            _compileDiagnosticEntries.Add(entry);
+            DiagnosticsList.Items.Insert(0, entry);
+        }
     }
 
     private void SetCleanState(string? filePath)
@@ -1204,10 +1253,7 @@ private void OpenProjectBtn_Click(object sender, RoutedEventArgs e)
             offset >= error.StartOffset && offset <= error.StartOffset + error.Length);
         if (compileError != null)
         {
-            string category = compileError.Message.StartsWith("Expected ", StringComparison.Ordinal) ||
-                              compileError.Message.StartsWith("Unexpected ", StringComparison.Ordinal)
-                ? "Syntax error"
-                : "Compile error";
+            string category = compileError.Severity == CompileDiagnosticSeverity.Warning ? "Warning" : "Error";
             _hoverTooltip.Content =
                 $"{category} (Ln {compileError.Line}, Col {compileError.Column}): {compileError.Message}";
             _hoverTooltip.IsOpen = true;
@@ -1219,8 +1265,7 @@ private void OpenProjectBtn_Click(object sender, RoutedEventArgs e)
 
         lock (_runtimeLock)
         {
-            bool isRunning = _plcTask != null && !_plcTask.IsCompleted;
-            if (isRunning && _activeProgram != null)
+            if (_activeProgram != null)
             {
                 string displayName = word;
                 StValue? value = null;
@@ -1485,12 +1530,201 @@ private void OpenProjectBtn_Click(object sender, RoutedEventArgs e)
 
     #region Factory I/O Connection & PLC Execution Loop
 
+    private async void FactoryIoSyncTimer_Tick(object? sender, EventArgs e)
+    {
+        if (AutoPlcSyncCheck.IsChecked != true || _factoryIoSyncBusy)
+            return;
+
+        _factoryIoSyncBusy = true;
+        bool wasReady = _factoryIoReady;
+        try
+        {
+            bool wasConnected = _modbus.IsConnected;
+            if (!wasConnected)
+            {
+                if (!int.TryParse(PortBox.Text.Trim(), out int port))
+                    throw new InvalidOperationException("Invalid TCP port number.");
+
+                await _modbus.ConnectAsync(HostBox.Text.Trim(), port, timeoutMs: 1000);
+                MarkFactoryIoAvailable();
+                return;
+            }
+            else if (!_factoryIoReady)
+            {
+                MarkFactoryIoAvailable();
+                return;
+            }
+            else if (IsPlcLoopRunning())
+            {
+                return;
+            }
+
+            byte unitId = _hardwareProfile.ModbusUnitId;
+            bool useCoils = UseCoilsForInputsCheck.IsChecked == true;
+            await Task.Run(() => _modbus.ReadDigitalInputs(unitId, 0, 1, useCoils));
+            MarkFactoryIoAvailable();
+        }
+        catch (Exception ex)
+        {
+            _modbus.Disconnect();
+            _factoryIoReady = false;
+            UpdateConnectionVisuals(false);
+            if (wasReady)
+                HandleFactoryIoUnavailable(ex.Message, wasReady);
+            else if (_lastFactoryIoSyncError != ex.Message)
+            {
+                _lastFactoryIoSyncError = ex.Message;
+                LogDiag(0, 0, $"Auto PLC is waiting for Factory I/O: {ex.Message}");
+            }
+        }
+        finally
+        {
+            _factoryIoSyncBusy = false;
+        }
+    }
+
+    private void AutoPlcSyncCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        _factoryIoReady = false;
+        _lastFactoryIoSyncError = null;
+        if (IsLoaded)
+            UpdateConnectionVisuals(_modbus.IsConnected);
+    }
+
+    private bool IsPlcLoopRunning() => _plcTask != null && !_plcTask.IsCompleted;
+
+    private async Task<bool> IsFactoryIoConnectedForControlAsync()
+    {
+        for (int attempt = 0; _factoryIoSyncBusy && attempt < 20; attempt++)
+            await Task.Delay(50);
+
+        try
+        {
+            if (!_modbus.IsConnected)
+            {
+                if (!int.TryParse(PortBox.Text.Trim(), out int port))
+                    return false;
+                await _modbus.ConnectAsync(HostBox.Text.Trim(), port, timeoutMs: 1000);
+            }
+
+            byte unitId = _hardwareProfile.ModbusUnitId;
+            bool useCoils = UseCoilsForInputsCheck.IsChecked == true;
+            await Task.Run(() => _modbus.ReadDigitalInputs(unitId, 0, 1, useCoils));
+            _factoryIoReady = true;
+            UpdateConnectionVisuals(true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _modbus.Disconnect();
+            _factoryIoReady = false;
+            UpdateConnectionVisuals(false);
+            if (_lastFactoryIoSyncError != ex.Message)
+            {
+                _lastFactoryIoSyncError = ex.Message;
+                LogDiag(0, 0, $"Factory I/O is not connected: {ex.Message}");
+            }
+            return false;
+        }
+    }
+
+    private async Task ToggleFactoryIoRunModeAsync(string action)
+    {
+        Process[] processes = Process.GetProcessesByName("Factory IO");
+        IntPtr[] windows;
+        try
+        {
+            windows = processes
+                .Select(process => process.MainWindowHandle)
+                .Where(handle => handle != IntPtr.Zero)
+                .Distinct()
+                .ToArray();
+        }
+        finally
+        {
+            foreach (var process in processes)
+                process.Dispose();
+        }
+
+        if (windows.Length != 1)
+        {
+            LogDiag(0, 0, windows.Length == 0
+                ? $"Could not {action} Factory I/O: its main window was not found."
+                : $"Could not {action} Factory I/O: multiple main windows were found.");
+            return;
+        }
+
+        IntPtr targetWindow = windows[0];
+        IntPtr previousWindow = GetForegroundWindow();
+        try
+        {
+            ShowWindow(targetWindow, ShowWindowRestore);
+            if (!SetForegroundWindow(targetWindow))
+                throw new InvalidOperationException("Windows did not allow Factory I/O to receive focus.");
+
+            await Task.Delay(150);
+            if (GetForegroundWindow() != targetWindow)
+                throw new InvalidOperationException("Factory I/O did not become the foreground window.");
+
+            keybd_event(VirtualKeyF5, 0, 0, UIntPtr.Zero);
+            keybd_event(VirtualKeyF5, 0, KeyboardKeyUp, UIntPtr.Zero);
+            LogDiag(0, 0, $"Sent F5 to Factory I/O to {action} its scene.");
+        }
+        catch (Exception ex)
+        {
+            LogDiag(0, 0, $"Could not {action} Factory I/O: {ex.Message}");
+        }
+        finally
+        {
+            if (previousWindow != IntPtr.Zero && previousWindow != targetWindow)
+                SetForegroundWindow(previousWindow);
+        }
+    }
+
+    private void MarkFactoryIoAvailable()
+    {
+        _lastFactoryIoSyncError = null;
+        UpdateConnectionVisuals(true);
+        if (_factoryIoReady)
+            return;
+
+        _factoryIoReady = true;
+        if (AutoPlcSyncCheck.IsChecked == true && !IsPlcLoopRunning())
+        {
+            LogDiag(0, 0, "Factory I/O Modbus server is available. Starting the PLC automatically.");
+            RunBtn_Click(this, new RoutedEventArgs());
+        }
+    }
+
+    private void HandleFactoryIoUnavailable(string reason, bool wasReady)
+    {
+        _factoryIoReady = false;
+        UpdateConnectionVisuals(false);
+        if (!wasReady || AutoPlcSyncCheck.IsChecked != true)
+            return;
+
+        LogDiag(0, 0, $"Factory I/O stopped responding: {reason}");
+        if (IsPlcLoopRunning())
+        {
+            StopPlcLoop();
+            LogDiag(0, 0, "PLC stopped automatically; RETAIN values were preserved.");
+        }
+    }
+
     private async void ConnectBtn_Click(object sender, RoutedEventArgs e)
     {
         if (_modbus.IsConnected)
         {
+            bool wasReady = _factoryIoReady;
+            AutoPlcSyncCheck.IsChecked = false;
             _modbus.Disconnect();
+            _factoryIoReady = false;
             UpdateConnectionVisuals(false);
+            if (wasReady && IsPlcLoopRunning())
+            {
+                StopPlcLoop();
+                LogDiag(0, 0, "PLC stopped after manual Factory I/O disconnect.");
+            }
             LogDiag(0, 0, "Disconnected from Factory I/O.");
             return;
         }
@@ -1508,7 +1742,10 @@ private void OpenProjectBtn_Click(object sender, RoutedEventArgs e)
         try
         {
             await _modbus.ConnectAsync(host, port, timeoutMs: 2500);
-            UpdateConnectionVisuals(true);
+            if (AutoPlcSyncCheck.IsChecked == true)
+                MarkFactoryIoAvailable();
+            else
+                UpdateConnectionVisuals(true);
             LogDiag(0, 0, $"Connected to Factory I/O Modbus TCP Server at {host}:{port} (Unit ID {_hardwareProfile.ModbusUnitId}).");
         }
         catch (Exception ex)
@@ -1534,14 +1771,23 @@ private void OpenProjectBtn_Click(object sender, RoutedEventArgs e)
     {
         ConnectionLed.Fill = new SolidColorBrush(connected ? Color.FromRgb(34, 197, 94) : Color.FromRgb(239, 68, 68));
         ConnectBtn.Content = connected ? "Disconnect" : "Connect";
-        IoModeBadge.Text = connected ? "LIVE FACTORY I/O" : "SIMULATION MODE";
+        IoModeBadge.Text = connected
+            ? "LIVE FACTORY I/O"
+            : AutoPlcSyncCheck.IsChecked == true ? "WAITING FOR FACTORY I/O" : "SIMULATION MODE";
         IoModeBadge.Foreground = new SolidColorBrush(connected ? Color.FromRgb(34, 197, 94) : Color.FromRgb(245, 158, 11));
     }
 
-    private void RunBtn_Click(object sender, RoutedEventArgs e)
+    private async void RunBtn_Click(object sender, RoutedEventArgs e)
     {
         if (!CompileCurrentSource(out var program) || program == null)
             return;
+
+        if (AutoPlcSyncCheck.IsChecked == true && !_modbus.IsConnected)
+        {
+            bool factoryIoConnected = await IsFactoryIoConnectedForControlAsync();
+            if (!factoryIoConnected)
+                await ToggleFactoryIoRunModeAsync("start");
+        }
 
         StopPlcLoop();
 
@@ -1592,10 +1838,15 @@ private void OpenProjectBtn_Click(object sender, RoutedEventArgs e)
         LogDiag(0, 0, "Executed single PLC scan cycle (10 ms delta).");
     }
 
-    private void StopBtn_Click(object sender, RoutedEventArgs e)
+    private async void StopBtn_Click(object sender, RoutedEventArgs e)
     {
+        bool stopFactoryIo = AutoPlcSyncCheck.IsChecked == true &&
+                             _factoryIoReady &&
+                             _modbus.IsConnected;
         StopPlcLoop();
         LogDiag(0, 0, "PLC stopped. Outputs cleared (VAR_RETAIN values preserved).");
+        if (stopFactoryIo)
+            await ToggleFactoryIoRunModeAsync("stop");
     }
 
     private void ColdResetBtn_Click(object sender, RoutedEventArgs e)
@@ -1705,12 +1956,15 @@ private void OpenProjectBtn_Click(object sender, RoutedEventArgs e)
                         Array.Copy(ain, _io.InputRegisters, ain.Length);
                     }
                     _lastModbusMs = (sw.ElapsedTicks - t0) * 1000.0 / Stopwatch.Frequency;
+                    _factoryIoReady = true;
                 }
                 catch (Exception ex)
                 {
+                    bool wasReady = _factoryIoReady;
                     _modbus.Disconnect();
+                    _factoryIoReady = false;
                     _lastRuntimeError = $"Modbus read error: {ex.Message}";
-                    Dispatcher.BeginInvoke(() => UpdateConnectionVisuals(false));
+                    Dispatcher.BeginInvoke(() => HandleFactoryIoUnavailable(ex.Message, wasReady));
                 }
             }
 
@@ -1748,9 +2002,11 @@ private void OpenProjectBtn_Click(object sender, RoutedEventArgs e)
                 }
                 catch (Exception ex)
                 {
+                    bool wasReady = _factoryIoReady;
                     _modbus.Disconnect();
+                    _factoryIoReady = false;
                     _lastRuntimeError = $"Modbus write error: {ex.Message}";
-                    Dispatcher.BeginInvoke(() => UpdateConnectionVisuals(false));
+                    Dispatcher.BeginInvoke(() => HandleFactoryIoUnavailable(ex.Message, wasReady));
                 }
             }
         }
@@ -1759,20 +2015,26 @@ private void OpenProjectBtn_Click(object sender, RoutedEventArgs e)
     private bool CompileCurrentSource(out StRuntimeProgram? program)
     {
         _liveCompileTimer.Stop();
-        DiagnosticsList.Items.Clear();
         var (compiled, diagnostics) = StCompiler.Compile(CodeEditor.Text, _hardwareProfile);
         UpdateCompileErrorMarkers(diagnostics);
+        ShowCompileDiagnostics(diagnostics);
 
-        if (diagnostics.Count > 0 || compiled == null)
+        int errorCount = diagnostics.Count(diagnostic => diagnostic.Severity == CompileDiagnosticSeverity.Error);
+        int warningCount = diagnostics.Count(diagnostic => diagnostic.Severity == CompileDiagnosticSeverity.Warning);
+        if (errorCount > 0 || compiled == null)
         {
-            EditorCheckStatus.Text = $"Compile failed: {diagnostics.Count} error(s)";
+            EditorCheckStatus.Text = $"Compile failed: {errorCount} error(s), {warningCount} warning(s)";
             EditorCheckStatus.Foreground = new SolidColorBrush(Color.FromRgb(252, 165, 165));
             program = null;
             return false;
         }
 
-        EditorCheckStatus.Text = "Compile passed";
-        EditorCheckStatus.Foreground = new SolidColorBrush(Color.FromRgb(134, 239, 172));
+        EditorCheckStatus.Text = warningCount > 0
+            ? $"Compile passed with {warningCount} warning(s)"
+            : "Compile passed";
+        EditorCheckStatus.Foreground = warningCount > 0
+            ? new SolidColorBrush(Color.FromRgb(229, 192, 123))
+            : new SolidColorBrush(Color.FromRgb(134, 239, 172));
         program = compiled;
         return true;
     }
@@ -1783,8 +2045,11 @@ private void OpenProjectBtn_Click(object sender, RoutedEventArgs e)
 
     private void RefreshLiveUi()
     {
+        bool variableStatesChanged;
         lock (_runtimeLock)
         {
+            variableStatesChanged = _variableStateColorizer.Update(_activeProgram?.Variables);
+
             for (int i = 0; i < DigitalRows.Count; i++)
             {
                 DigitalRows[i].UpdateStates(_io.DigitalInputs[i], _io.DigitalOutputs[i], _io.OutputForceModes[i]);
@@ -1839,6 +2104,8 @@ private void OpenProjectBtn_Click(object sender, RoutedEventArgs e)
         _activeBranchRenderer.Line = _plcTask != null && !_plcTask.IsCompleted
             ? _activeProgram?.ActiveLine ?? 0
             : 0;
+        if (variableStatesChanged)
+            CodeEditor.TextArea.TextView.Redraw();
         CodeEditor.TextArea.TextView.InvalidateLayer(KnownLayer.Background);
         DrawTrend();
         UpdateStatusBar();
@@ -2008,6 +2275,13 @@ private void OpenProjectBtn_Click(object sender, RoutedEventArgs e)
             CodeEditor.Focus();
             CodeEditor.TextArea.Caret.Location = new TextLocation(entry.Line, Math.Max(1, entry.Column));
             CodeEditor.ScrollToLine(entry.Line);
+            if (entry.Severity is { } severity)
+            {
+                var marker = _compileErrorRenderer.Errors.FirstOrDefault(error =>
+                    error.Line == entry.Line && error.Column == entry.Column && error.Severity == severity);
+                if (marker != null)
+                    CodeEditor.Select(marker.StartOffset, marker.Length);
+            }
         }
     }
 
@@ -2107,9 +2381,76 @@ public sealed class ActiveBranchRenderer : IBackgroundRenderer
     }
 }
 
+public sealed class VariableStateColorizer : DocumentColorizingTransformer
+{
+    private static readonly SolidColorBrush ActiveBrush = new(Color.FromRgb(134, 239, 172));
+    private static readonly SolidColorBrush InactiveBrush = new(Color.FromRgb(252, 165, 165));
+    private Dictionary<string, bool> _values = new(StringComparer.OrdinalIgnoreCase);
+
+    public bool Update(IReadOnlyDictionary<string, StValue>? variables)
+    {
+        var updated = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        if (variables != null)
+        {
+            foreach (var (name, value) in variables)
+            {
+                if (TryGetActiveState(value, out bool isActive))
+                    updated[name] = isActive;
+            }
+        }
+
+        bool changed = _values.Count != updated.Count ||
+            _values.Any(pair => !updated.TryGetValue(pair.Key, out bool value) || value != pair.Value);
+        _values = updated;
+        return changed;
+    }
+
+    private static bool TryGetActiveState(StValue value, out bool isActive)
+    {
+        if (value.Type == StDataType.Bool)
+        {
+            isActive = value.BoolVal;
+            return true;
+        }
+
+        string? outputName = value.Type switch
+        {
+            StDataType.Ton or StDataType.Tof or StDataType.Tp or
+                StDataType.Ctu or StDataType.Ctd or StDataType.RTrig or StDataType.FTrig => "Q",
+            StDataType.Rs or StDataType.Sr => "Q1",
+            _ => null
+        };
+        if (outputName != null &&
+            value.Members?.TryGetValue(outputName, out var output) == true &&
+            output.Type == StDataType.Bool)
+        {
+            isActive = output.BoolVal;
+            return true;
+        }
+
+        isActive = false;
+        return false;
+    }
+
+    protected override void ColorizeLine(DocumentLine line)
+    {
+        string text = CurrentContext.Document.GetText(line);
+        foreach (Match match in Regex.Matches(text, @"\b[A-Za-z_][A-Za-z0-9_]*\b"))
+        {
+            if (!_values.TryGetValue(match.Value, out bool isActive))
+                continue;
+
+            var brush = isActive ? ActiveBrush : InactiveBrush;
+            ChangeLinePart(line.Offset + match.Index, line.Offset + match.Index + match.Length,
+                element => element.TextRunProperties.SetForegroundBrush(brush));
+        }
+    }
+}
+
 public sealed class CompileErrorRenderer : IBackgroundRenderer
 {
     private static readonly Pen ErrorPen = new(new SolidColorBrush(Color.FromRgb(239, 68, 68)), 1.4);
+    private static readonly Pen WarningPen = new(new SolidColorBrush(Color.FromRgb(229, 192, 123)), 1.4);
 
     public List<CompileErrorMarker> Errors { get; } = [];
     public KnownLayer Layer => KnownLayer.Selection;
@@ -2149,16 +2490,24 @@ public sealed class CompileErrorRenderer : IBackgroundRenderer
                 context.LineTo(new Point(right, baseline + (raised ? -1.5 : 1.5)), true, false);
             }
             squiggle.Freeze();
-            drawingContext.DrawGeometry(null, ErrorPen, squiggle);
+            drawingContext.DrawGeometry(null,
+                error.Severity == CompileDiagnosticSeverity.Warning ? WarningPen : ErrorPen,
+                squiggle);
         }
     }
 }
 
-public sealed record CompileErrorMarker(int StartOffset, int Length, int Line, int Column, string Message);
+public sealed record CompileErrorMarker(
+    int StartOffset,
+    int Length,
+    int Line,
+    int Column,
+    string Message,
+    CompileDiagnosticSeverity Severity);
 
 public sealed record TrendSample(long TimestampMs, short[] InputRegisters, short[] OutputRegisters, bool[] DigitalInputs, bool[] DigitalOutputs);
 
-public sealed record DiagEntry(int Line, int Column, string Display)
+public sealed record DiagEntry(int Line, int Column, string Display, CompileDiagnosticSeverity? Severity = null)
 {
     public override string ToString() => Display;
 }

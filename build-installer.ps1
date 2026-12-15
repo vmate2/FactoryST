@@ -146,4 +146,4 @@ if ($LASTEXITCODE -ne 0) {
     throw "Inno Setup compilation failed with exit code $LASTEXITCODE."
 }
 
-Write-Host "`nSUCCESS! Distributable installer created at: dist\FactoryST-Setup-0.1.1.exe" -ForegroundColor Green
+Write-Host "`nSUCCESS! Distributable installer created at: dist\FactoryST-Setup-1.1.0.exe" -ForegroundColor Green

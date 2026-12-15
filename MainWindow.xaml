@@ -65,6 +65,9 @@
                               VerticalAlignment="Center" Margin="10,0,0,0"
                               ToolTip="Check this if Factory I/O 'Write Digital' is set to Coils instead of Inputs"/>
                     <Button x:Name="ConnectBtn" Content="Connect" Click="ConnectBtn_Click" Margin="10,0,0,0" Background="#1D4ED8" BorderBrush="#2563EB"/>
+                    <CheckBox x:Name="AutoPlcSyncCheck" Content="Auto PLC" IsChecked="True" Foreground="{StaticResource TextPrimary}"
+                              VerticalAlignment="Center" Margin="8,0,0,0" Checked="AutoPlcSyncCheck_Changed" Unchecked="AutoPlcSyncCheck_Changed"
+                              ToolTip="Synchronize Factory I/O and PLC Run/Stop. FactoryST sends F5 to the Factory I/O window; RETAIN values are preserved."/>
                     <Button x:Name="HelpBtn" Content="Setup Guide (?)" Click="HelpBtn_Click" Margin="6,0,0,0" ToolTip="How to configure Factory I/O driver"/>
                 </StackPanel>
 
@@ -166,7 +169,8 @@
                                 <CheckBox x:Name="ImportSceneCodeCheck" Content="Inject VAR" IsChecked="True" Foreground="{StaticResource TextPrimary}" FontSize="11"
                                           VerticalAlignment="Center" Margin="6,0,0,0" ToolTip="Generate declarations for imported scene tags"/>
                                 <CheckBox x:Name="ImportAtCaretCheck" Content="@ caret" Foreground="{StaticResource TextPrimary}" FontSize="11"
-                                          VerticalAlignment="Center" Margin="4,0,0,0" ToolTip="Insert the VAR block/declarations at the editor caret"/>
+                                          VerticalAlignment="Center" Margin="4,0,0,0"
+                                          ToolTip="Insert at the caret when it is inside a VAR block; otherwise use the PROGRAM VAR block"/>
                                 <Button Content="Sync → VAR" Click="SyncAllTagsBtn_Click" Padding="7,2" FontSize="11" Margin="6,0,0,0"
                                         Background="#1D4ED8" BorderBrush="#2563EB"
                                         ToolTip="Insert/update all named I/O tags into your Structured Text VAR block"/>
@@ -294,7 +298,7 @@
                 <DockPanel Background="{StaticResource BgPanel}">
                     <Border DockPanel.Dock="Top" Background="{StaticResource BgHeader}" Padding="10,4" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="0,0,0,1">
                         <DockPanel>
-                            <TextBlock Text="DIAGNOSTICS (Double-click error to jump to line)" FontWeight="Bold" FontSize="11" Foreground="{StaticResource TextBright}" VerticalAlignment="Center"/>
+                            <TextBlock Text="DIAGNOSTICS (Double-click an item to jump to its highlighted section)" FontWeight="Bold" FontSize="11" Foreground="{StaticResource TextBright}" VerticalAlignment="Center"/>
                             <TextBlock x:Name="EditorCheckStatus" Text="Live syntax check: ready" DockPanel.Dock="Right"
                                        FontSize="11" Foreground="#9CA3AF" VerticalAlignment="Center" Margin="12,0,10,0"/>
                             <Button Content="Collapse" DockPanel.Dock="Right" Padding="7,1" FontSize="10" Click="ToggleBottomPanel_Click"/>

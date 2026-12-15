@@ -519,11 +519,33 @@ public static class FactoryIoSync
         if (pointList.Count == 0) return source;
 
         caretOffset = Math.Clamp(caretOffset, 0, source.Length);
-        var varBlock = Regex.Match(source, @"\bVAR(?:_INPUT|_OUTPUT|_GLOBAL|_RETAIN)?\b(?<body>.*?)\bEND_VAR\b",
-            RegexOptions.IgnoreCase | RegexOptions.Singleline);
-        bool insideVarBlock = varBlock.Success &&
-            caretOffset >= varBlock.Groups["body"].Index &&
-            caretOffset <= varBlock.Groups["body"].Index + varBlock.Groups["body"].Length;
+        const RegexOptions blockOptions = RegexOptions.IgnoreCase | RegexOptions.Multiline | RegexOptions.Singleline;
+        var programMatch = Regex.Match(source,
+            @"^[ \t]*PROGRAM[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*(?:\r?\n|$)",
+            RegexOptions.IgnoreCase | RegexOptions.Multiline);
+        int programBodyStart = programMatch.Success ? programMatch.Index + programMatch.Length : 0;
+        var programEndMatch = programMatch.Success
+            ? new Regex(@"^[ \t]*END_PROGRAM\b", RegexOptions.IgnoreCase | RegexOptions.Multiline)
+                .Match(source, programBodyStart)
+            : Match.Empty;
+        int programBodyEnd = programEndMatch.Success ? programEndMatch.Index : source.Length;
+        string programBody = source.Substring(programBodyStart, programBodyEnd - programBodyStart);
+        var varBlockInProgram = Regex.Match(programBody,
+            @"^[ \t]*VAR(?:_INPUT|_OUTPUT|_GLOBAL|_RETAIN)?\b(?<body>.*?)^[ \t]*END_VAR\b",
+            blockOptions);
+        var fallbackVarBlock = !programMatch.Success
+            ? Regex.Match(source, @"\bVAR(?:_INPUT|_OUTPUT|_GLOBAL|_RETAIN)?\b(?<body>.*?)\bEND_VAR\b",
+                RegexOptions.IgnoreCase | RegexOptions.Singleline)
+            : Match.Empty;
+        Match varBlock = programMatch.Success ? varBlockInProgram : fallbackVarBlock;
+        int varBlockBodyOffset = programMatch.Success ? programBodyStart : 0;
+        int varBodyStart = varBlock.Success
+            ? varBlockBodyOffset + varBlock.Groups["body"].Index
+            : -1;
+        int varBodyEnd = varBlock.Success
+            ? varBodyStart + varBlock.Groups["body"].Length
+            : -1;
+        bool insideVarBlock = varBlock.Success && caretOffset >= varBodyStart && caretOffset <= varBodyEnd;
 
         var existingNames = Regex.Matches(source, @"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)\s*(?:AT\s+%(?:IX|QX|IW|QW)\d+(?:\.\d+)?)?\s*:",
                 RegexOptions.IgnoreCase | RegexOptions.Multiline)
@@ -542,20 +564,27 @@ public static class FactoryIoSync
         }
         if (declarationLines.Count == 0) return source;
 
-        int insertOffset = caretOffset;
+        string newline = source.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+        string declarations = string.Join(newline, declarationLines);
+
         if (insideVarBlock)
         {
-            insertOffset = source.LastIndexOf('\n', Math.Max(0, caretOffset - 1));
-            insertOffset = insertOffset < 0 ? varBlock.Groups["body"].Index : insertOffset + 1;
+            int insertOffset = source.LastIndexOf('\n', Math.Max(0, caretOffset - 1));
+            insertOffset = insertOffset < varBodyStart ? varBodyStart : insertOffset + 1;
+            return source.Insert(insertOffset, declarations + newline);
         }
 
-        string declarations = string.Join(Environment.NewLine, declarationLines);
+        if (varBlock.Success)
+        {
+            int endVarOffset = varBlockBodyOffset + varBlock.Index + varBlock.Length - "END_VAR".Length;
+            int endVarLineStart = source.LastIndexOf('\n', endVarOffset);
+            int insertOffset = endVarLineStart < 0 ? endVarOffset : endVarLineStart + 1;
+            return source.Insert(insertOffset, declarations + newline);
+        }
 
-        if (insideVarBlock)
-            return source.Insert(insertOffset, declarations + Environment.NewLine);
-
-        string block = $"VAR{Environment.NewLine}{declarations}{Environment.NewLine}END_VAR{Environment.NewLine}";
-        return source.Insert(insertOffset, block + Environment.NewLine);
+        string block = $"VAR{newline}{declarations}{newline}END_VAR{newline}";
+        int blockInsertOffset = programMatch.Success ? programBodyStart : caretOffset;
+        return source.Insert(blockInsertOffset, block + newline);
     }
 
     private static XDocument LoadXmlDocument(string filePath)
